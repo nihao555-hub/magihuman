@@ -59,6 +59,19 @@ def load_model(device: str = "cpu"):
 
 def transcribe(audio_path: str | Path, device: str = "cpu", model=None) -> Transcript:
     """转写音频，返回全文与带时间戳分段。可传入已加载的模型。"""
+    from .remote_gpu import remote_ai_enabled
+
+    if remote_ai_enabled():
+        from .remote_gpu import transcribe_remote
+
+        result = transcribe_remote(audio_path)
+        return Transcript(
+            text=result["text"],
+            segments=[
+                Segment(item["start"], item["end"], item["text"])
+                for item in result["segments"]
+            ],
+        )
     if model is None:
         model = load_model(device)
     results = model.generate(

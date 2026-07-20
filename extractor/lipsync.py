@@ -1,119 +1,164 @@
-"""原视频对口型：本地 MuseTalk V1.5（本地主选，LatentSync/云端可后续兜底）。
+"""原视频第四步对口型路由。
 
-把第三步生成的配音贴回原视频人脸，使口型与新配音对齐。
-
-MuseTalk 依赖（torch 2.0.1 / mmcv / mmpose / tensorflow）与主环境（FunASR/CosyVoice）
-严重冲突，因此通过其独立虚拟环境以子进程方式调用官方 `scripts.inference`：
-    MUSETALK_DIR  MuseTalk 仓库路径（默认 ~/MuseTalk，内含 .venv、models/、data/）
-
-CPU 上为逐帧生成，速度较慢（约实时的数十倍），生产建议 GPU。
+open-sota：LipForcing 14B，输入原视频+目标语音，默认只替换嘴部区域。
+quality：Sync Labs sync-3 商业精品模式。
+draft：MuseTalk 1.5 本机快速草稿；LatentSync 仅保留兼容。
 """
 
 from __future__ import annotations
 
 import os
-import shutil
-import subprocess
-import tempfile
 from pathlib import Path
-
-_DEFAULT_DIR = os.path.expanduser("~/MuseTalk")
-
-
-def _model_paths(repo: str, version: str) -> tuple[str, str]:
-    if version == "v15":
-        return "models/musetalkV15/unet.pth", "models/musetalkV15/musetalk.json"
-    return "models/musetalk/pytorch_model.bin", "models/musetalk/musetalk.json"
 
 
 def lipsync(
     video_path: str | Path,
     audio_path: str | Path,
     out_path: str | Path,
+    engine: str | None = None,
     version: str = "v15",
     bbox_shift: int = 0,
+    inference_steps: int = 20,
+    guidance_scale: float = 1.5,
     ffmpeg_path: str = "/usr/bin",
     timeout: int = 7200,
-) -> Path:
-    """用 MuseTalk 让原视频人脸口型对齐驱动音频，写出 mp4，返回输出路径。
+) -> tuple[Path, str]:
+    """返回 (输出路径, 实际引擎名)。"""
+    engine = (engine or os.environ.get("LIPSYNC_ENGINE", "auto")).lower()
 
-    video_path: 含人脸的原视频（建议 25fps）
-    audio_path: 驱动音频（第三步的配音）
-    version:    v15（默认，V1.5）或 v1（V1.0）
-    bbox_shift: 嘴部区域上下微调（影响张口幅度，见 MuseTalk BBOX_SHIFT 文档）
-    """
-    repo = os.environ.get("MUSETALK_DIR", _DEFAULT_DIR)
-    venv_py = os.path.join(repo, ".venv", "bin", "python")
-    if not os.path.exists(venv_py):
-        raise RuntimeError(f"未找到 MuseTalk 虚拟环境: {venv_py}（请先安装 MuseTalk）")
+    if engine == "auto":
+        from .lipsync_lipforcing import lipforcing_available
+        from .lipsync_latentsync import latentsync_available
+        from .lipsync_sync3 import sync3_available
 
-    video_path = Path(video_path).absolute()
-    audio_path = Path(audio_path).absolute()
-    out_path = Path(out_path).absolute()
-    for p in (video_path, audio_path):
-        if not p.exists():
-            raise FileNotFoundError(f"输入不存在: {p}")
-    out_path.parent.mkdir(parents=True, exist_ok=True)
+        if lipforcing_available():
+            engine = "lipforcing"
+        elif sync3_available():
+            engine = "sync3"
+        elif latentsync_available():
+            engine = "latentsync"
+        else:
+            engine = "musetalk"
 
-    unet_path, unet_config = _model_paths(repo, version)
+    if engine in ("lipforcing", "lipforcing-14b", "open", "open-sota"):
+        from .lipsync_lipforcing import lipsync_lipforcing
 
-    with tempfile.TemporaryDirectory() as tmp:
-        cfg_path = os.path.join(tmp, "task.yaml")
-        result_dir = os.path.join(tmp, "results")
-        # 配置里的 bbox_shift 仅在非零时写入（0 走默认）
-        lines = [
-            "task_0:",
-            f'  video_path: "{video_path}"',
-            f'  audio_path: "{audio_path}"',
-        ]
-        if bbox_shift:
-            lines.append(f"  bbox_shift: {bbox_shift}")
-        Path(cfg_path).write_text("\n".join(lines) + "\n", encoding="utf-8")
-
-        proc = subprocess.run(
-            [
-                venv_py, "-m", "scripts.inference",
-                "--inference_config", cfg_path,
-                "--result_dir", result_dir,
-                "--unet_model_path", unet_path,
-                "--unet_config", unet_config,
-                "--version", version,
-                "--ffmpeg_path", ffmpeg_path,
-            ],
-            cwd=repo,
-            capture_output=True,
-            text=True,
+        out = lipsync_lipforcing(
+            video_path,
+            audio_path,
+            out_path,
             timeout=timeout,
         )
-        if proc.returncode != 0:
-            raise RuntimeError(f"MuseTalk 推理失败: {proc.stderr[-2000:]}")
-
-        produced = sorted(
-            Path(result_dir).rglob("*.mp4"), key=lambda p: p.stat().st_mtime
+        backend = (
+            "remote"
+            if os.environ.get("LIPFORCING_API_URL")
+            else "local-48gb"
         )
-        if not produced:
-            raise RuntimeError(f"MuseTalk 未产出视频。stderr: {proc.stderr[-1000:]}")
-        # shutil.move 处理跨文件系统（/tmp 与目标目录不同盘）情形，Path.replace 会失败
-        shutil.move(str(produced[-1]), str(out_path))
-    return out_path
+        return out, f"lipforcing-14b({backend})"
+
+    if engine in ("sync3", "sync-3", "sync", "quality", "commercial"):
+        from .lipsync_sync3 import lipsync_sync3
+
+        out = lipsync_sync3(
+            video_path,
+            audio_path,
+            out_path,
+            timeout=timeout,
+        )
+        return out, "sync-3"
+
+    if engine in ("latentsync", "latentsync-1.6", "ls"):
+        from .lipsync_latentsync import lipsync_latentsync
+
+        # 旧 API 的 v15 映射到 LatentSync 1.6；显式 1.5 走轻量版
+        if version in ("1.5", "v1.5"):
+            ls_ver = "1.5"
+        else:
+            ls_ver = "1.6"
+        out = lipsync_latentsync(
+            video_path,
+            audio_path,
+            out_path,
+            version=ls_ver,
+            inference_steps=inference_steps,
+            guidance_scale=guidance_scale,
+            timeout=timeout,
+        )
+        backend = (
+            "remote-ssh"
+            if os.environ.get("LATENTSYNC_REMOTE", "").lower()
+            in ("1", "true", "yes", "on")
+            else "local"
+        )
+        return out, f"latentsync-{ls_ver}({backend})"
+
+    if engine in ("musetalk", "muse", "draft", "local-draft"):
+        from .lipsync_musetalk import lipsync_musetalk
+
+        out = lipsync_musetalk(
+            video_path,
+            audio_path,
+            out_path,
+            version=version if version in ("v15", "v1") else "v15",
+            bbox_shift=bbox_shift,
+            ffmpeg_path=ffmpeg_path,
+            timeout=timeout,
+        )
+        return out, f"musetalk-{version}"
+
+    if engine == "moark":
+        raise RuntimeError(
+            "模力方舟 Serverless 暂无对口型/口型同步模型"
+            "（仅有 Wan/Hunyuan 等文生视频）。请使用本地 latentsync。"
+        )
+
+    raise ValueError(
+        f"未知 lipsync 引擎: {engine}。可选: auto | lipforcing | sync3 "
+        "| musetalk | latentsync"
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    parser = argparse.ArgumentParser(description="原视频对口型（MuseTalk）")
+    parser = argparse.ArgumentParser(
+        description="原视频对口型（开源 LipForcing → 商业 Sync-3 → 本机草稿）"
+    )
     parser.add_argument("video", help="含人脸的原视频")
     parser.add_argument("audio", help="驱动音频（配音）")
     parser.add_argument("out", help="输出 mp4 路径")
-    parser.add_argument("--version", default="v15", choices=["v15", "v1"])
+    parser.add_argument(
+        "--engine",
+        default=os.environ.get("LIPSYNC_ENGINE", "auto"),
+        choices=[
+            "auto",
+            "lipforcing",
+            "sync3",
+            "musetalk",
+            "latentsync",
+        ],
+    )
+    parser.add_argument(
+        "--version",
+        default="14b",
+        help="LipForcing: 14b；Sync: sync-3；LatentSync: 1.6/1.5",
+    )
     parser.add_argument("--bbox-shift", type=int, default=0)
+    parser.add_argument("--inference-steps", type=int, default=20)
+    parser.add_argument("--guidance-scale", type=float, default=1.5)
     args = parser.parse_args(argv)
 
-    out = lipsync(
-        args.video, args.audio, args.out,
-        version=args.version, bbox_shift=args.bbox_shift,
+    out, used = lipsync(
+        args.video,
+        args.audio,
+        args.out,
+        engine=args.engine,
+        version=args.version,
+        bbox_shift=args.bbox_shift,
+        inference_steps=args.inference_steps,
+        guidance_scale=args.guidance_scale,
     )
-    print(str(out))
+    print(f"{out}\tengine={used}")
     return 0
 
 

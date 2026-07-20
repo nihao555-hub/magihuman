@@ -18,13 +18,26 @@ _DEFAULT_DIR = os.path.expanduser("~/index-tts")
 
 _INFER_SNIPPET = """
 import sys
-from indextts.infer_v2 import IndexTTS2
+import indextts.infer_v2 as _iv2
+
+# 跳过 QwenEmotion（仅文字情感控制用，克隆用不到）：
+# 省约 1.1GB 内存，且避免低内存机器上 accelerate 磁盘 offload 报错。
+class _NoQwenEmotion:
+    def __init__(self, model_dir):
+        pass
+
+    def inference(self, text):
+        raise RuntimeError("QwenEmotion disabled (emo text control unavailable)")
+
+_iv2.QwenEmotion = _NoQwenEmotion
 
 text, prompt_audio, out_path = sys.argv[1], sys.argv[2], sys.argv[3]
-tts = IndexTTS2(
+import torch
+_use_gpu = torch.cuda.is_available()
+tts = _iv2.IndexTTS2(
     cfg_path="checkpoints/config.yaml",
     model_dir="checkpoints",
-    use_fp16=False,
+    use_fp16=_use_gpu,  # GPU 上用 fp16 省显存（6GB 可跑），CPU 上 fp32
     use_cuda_kernel=False,
     use_deepspeed=False,
 )
@@ -39,22 +52,46 @@ def clone_speak_indextts(
     timeout: int = 3600,
 ) -> Path:
     """用参考音频音色朗读 text（IndexTTS2），写出 wav，返回输出路径。"""
+    from .remote_gpu import remote_ai_enabled
+
+    if remote_ai_enabled():
+        from .remote_gpu import tts_remote
+
+        return tts_remote(text, prompt_audio, out_path)
     repo = os.environ.get("INDEXTTS_DIR", _DEFAULT_DIR)
     out_path = Path(out_path).absolute()
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
+    env = dict(os.environ)
+    # 首次运行需从 HF 拉 w2v-bert / MaskGCT / BigVGAN，国内默认走镜像
+    env.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+
+    # 优先直接用仓库 venv 的 python（uv run 在部分 Windows 环境不稳定）
+    venv_py = None
+    for rel in (".venv/Scripts/python.exe", ".venv/bin/python"):
+        p = os.path.join(repo, rel)
+        if os.path.exists(p):
+            venv_py = p
+            break
+    cmd = (
+        [venv_py, "-c", _INFER_SNIPPET]
+        if venv_py
+        else ["uv", "run", "--no-sync", "python", "-c", _INFER_SNIPPET]
+    )
+
     proc = subprocess.run(
-        [
-            "uv", "run", "--no-sync", "python", "-c", _INFER_SNIPPET,
-            text, str(Path(prompt_audio).absolute()), str(out_path),
-        ],
+        [*cmd, text, str(Path(prompt_audio).absolute()), str(out_path)],
         cwd=repo,
+        env=env,
         capture_output=True,
         text=True,
         timeout=timeout,
     )
     if proc.returncode != 0:
-        raise RuntimeError(f"IndexTTS2 推理失败: {proc.stderr[-2000:]}")
+        detail = (proc.stderr or "").strip() or (proc.stdout or "").strip()
+        raise RuntimeError(
+            f"IndexTTS2 推理失败(exit={proc.returncode}): {detail[-2000:]}"
+        )
     if not out_path.exists():
         raise RuntimeError(f"IndexTTS2 未产出音频: {out_path}")
     return out_path

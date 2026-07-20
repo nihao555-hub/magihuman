@@ -1,3 +1,25 @@
+# Human IP Studio · extractor（PRD V1.1 全链路）
+
+服务端接口一览（`uvicorn extractor.server:app --port 8300`）：
+
+| 接口 | PRD | 说明 |
+|------|-----|------|
+| `GET /hardware` | HW-001~006 | 显存识别 + 各步骤本地/云端适配计划 |
+| `POST /precheck` | PRE-001~005 | 上传素材前置校验（嘈杂/晃动/远景/削波） |
+| `POST /extract` | EXT 系列 | 链接/视频 → 文案 + 时间戳 |
+| `POST /rewrite` | TXT 系列 | 文案改写 |
+| `POST /tts` | AUD 系列 | 声音克隆（Fish S2.1-Pro 主选） |
+| `POST /similarity` | 7.2 音色保真 | 声纹相似度质检 |
+| `POST /align` | LIP-002 | 音频优先时长对齐 |
+| `POST /lipsync` | LIP 系列 | 对口型（LipForcing/Sync-3/MuseTalk） |
+| `POST /subtitles` | SUB 系列 | 强制对齐 + SRT/ASS + 关键词高亮/卡拉OK + 烧录 |
+| `POST /materials/plan` | MAT 系列 | 关键词-素材映射（高级版） |
+| `POST /cover` | COV 系列 | 关键帧候选 + 程序化中文排版封面 |
+| `POST /export` | EXP 系列 | 9:16/3:4 双画幅 + 时长分层 + 最终质检 |
+| `POST /pipeline/run` | ACC-001/003 | 七步流水线断点续跑与失败恢复 |
+
+---
+
 # 文案提取模块（链接 → 口播文案）
 
 粘贴社媒视频链接，自动下载音频并本地转写出口播文案。
@@ -58,34 +80,26 @@ curl -X POST http://127.0.0.1:8300/rewrite \
 
 可通过 `DEEPSEEK_BASE_URL` / `DEEPSEEK_MODEL` 切换到其他 OpenAI 兼容供应商（如通义千问）。
 
-## 声音克隆 TTS（本地 CosyVoice2）
+## 声音克隆 TTS（2026.7 选型）
 
-零样本声音克隆：参考音频（原视频中 5-15s 纯人声）+ 对应原话 → 用该音色朗读任意新文案。
+- 质量主选 `fish-s2.1`：**Fish Audio S2.1-Pro**。支持 83 种语言、短参考音频零样本克隆，以及 `[自然语言描述]` 情感/停顿控制。需 `FISH_API_KEY`。
+- 本地旧路径 `indextts` / `cosyvoice`：仅显式选择时使用，不再标为 2026.7 SOTA。
+- 付费降级 `minimax` / `moark`：保留兼容。
+- 本地 S2-Pro 需要约 24GB 显存；当前 RTX 3060 6GB 不适合部署，因此质量模式走官方云 API。
+
+默认 `engine=fish-s2.1`，不会在未提示的情况下回退到机械感更明显的旧模型。
 
 ```bash
-# 一次性准备
-git clone --recurse-submodules https://github.com/FunAudioLLM/CosyVoice.git ~/CosyVoice
-pip install -r extractor/requirements-tts.txt
-python3 -c "from modelscope import snapshot_download; snapshot_download('iic/CosyVoice2-0.5B', local_dir='/home/ubuntu/models/CosyVoice2-0.5B')"
+# .env
+# FISH_API_KEY=...
+# FISH_TTS_MODEL=s2.1-pro
 
-# 服务接口（首次调用时加载模型）
+# 服务接口
 curl -X POST http://127.0.0.1:8300/tts -H "Content-Type: application/json" \
-    -d '{"text": "要朗读的新文案", "prompt_audio": "/path/ref.wav", "prompt_text": "参考音频里的原话", "out_path": "outputs/tts.wav"}'
+  -d '{"text":"要朗读的新文案","prompt_audio":"/path/ref.wav","prompt_text":"参考音频准确原文","out_path":"outputs/tts.wav","engine":"fish-s2.1"}'
 ```
 
-路径可用 `COSYVOICE_DIR` / `COSYVOICE_MODEL` 环境变量覆盖。注意 `transformers` 必须为 4.51.x（5.x 不兼容）。CPU 推理较慢（约 7-8x 实时）；MiniMax 等云端 TTS 可作为速度兜底后续接入。
-
-### 备选引擎：IndexTTS2
-
-`/tts` 请求加 `"engine": "indextts"` 可切换到 B 站开源的 IndexTTS2（无需 prompt_text，只要参考音频；情感表现力更强）。因其依赖（torch 2.8 / transformers 4.52）与主环境冲突，通过独立 uv 虚拟环境以子进程运行：
-
-```bash
-git clone https://github.com/index-tts/index-tts.git ~/index-tts
-cd ~/index-tts && uv sync -p python3.10
-python3 -c "from modelscope import snapshot_download; snapshot_download('IndexTeam/IndexTTS-2', local_dir='/home/ubuntu/index-tts/checkpoints')"
-```
-
-仓库路径可用 `INDEXTTS_DIR` 覆盖。模型约 8GB，加载+推理内存占用大（8GB 内存机器需 ≥12G swap），CPU 上比 CosyVoice2 慢数倍（RTF≈16），更适合 GPU 环境。
+环境变量：`FISH_API_KEY`、`FISH_TTS_MODEL`、`FISH_S2_STYLE`、`TTS_ENGINE`。
 
 ## 声纹相似度质检（克隆音色 vs 原音色）
 
@@ -105,28 +119,79 @@ curl -X POST http://127.0.0.1:8300/similarity -H "Content-Type: application/json
 
 `score` 为两段音频说话人嵌入的余弦相似度，`same_speaker` 按 `threshold`（默认 0.5，可调）判定。适合作为克隆环节的自动质检门槛，也可用来横向对比不同 TTS 引擎（CosyVoice2 / IndexTTS2）的克隆保真度。实测参考：同一说话人的 CosyVoice2 克隆 vs 原音色 ≈ 0.81，不同说话人之间 ≈ 0.09-0.13。
 
-## 原视频对口型（本地 MuseTalk V1.5）
+## 原视频对口型（2026.7 选型）
 
-把第三步的配音贴回原视频人脸，使口型与新配音对齐（本地主选 MuseTalk，LatentSync/云端可后续兜底）。
+- 开源 SOTA `lipforcing`：**LipForcing 14B**（2026-07-07 权重与推理代码）。输入原视频和目标语音，自动检测/对齐 512×512 人脸，默认只融合生成嘴部，人物其余区域沿用原视频。
+- 商业精品 `sync3`：**Sync Labs sync-3**。适合追求 4K、遮挡、侧脸和复杂镜头的最终交付。
+- 24GB 开源实用档 `latentsync`：**ByteDance LatentSync 1.6**（512×512，约 18GB 显存）。官方代码截至 2026-07 仍为 2025-06-20 的 `a229c39`，官方 1.6 权重发布于 2025-06-11；不存在可升级的“2026-07 LatentSync”。当前 RTX 4090 服务器上的权重已校验为官方 1.6。
+- 本机草稿 `musetalk`：仅用于 6GB 机器快速预览，不标为 SOTA。
 
 ```bash
-# 一次性准备（独立虚拟环境，依赖 torch2.0.1/mmcv/mmpose，与主环境隔离）
-git clone https://github.com/TMElyralab/MuseTalk.git ~/MuseTalk
-cd ~/MuseTalk && python3 -m venv .venv && source .venv/bin/activate
-pip install torch==2.0.1 torchvision==0.15.2 torchaudio==2.0.2 --index-url https://download.pytorch.org/whl/cpu
-pip install -r requirements.txt && pip install -U openmim
-pip install "setuptools<70" && pip install chumpy==0.70 --no-build-isolation  # 否则 mmpose 装不上
-mim install mmengine "mmcv==2.0.1" "mmdet==3.1.0" "mmpose==1.1.0"
-bash download_weights.sh   # 注意新版 gdown 需用 `gdown <id> -O ...`（去掉 --id）；huggingface-cli 改用 `hf download`
+# .env
+# LIPFORCING_API_URL=http://<48GB-GPU>:8400
+# LIPFORCING_API_KEY=...
+# SYNC_API_KEY=...          # 商业精品模式
+# LATENTSYNC_REMOTE=1       # 24GB GPU 可通过 SSH 跑官方 1.6
+# LATENTSYNC_REMOTE_DIR=/root/LatentSync
+# LIPSYNC_ENGINE=auto       # LipForcing → Sync-3 → LatentSync → MuseTalk
 
-# CLI
-python -m extractor.lipsync 原视频.mp4 配音.wav 输出.mp4
-# 服务接口
+# CLI / API
+python -m extractor.lipsync 原视频.mp4 配音.wav 输出.mp4 --engine lipforcing
+python -m extractor.lipsync 原视频.mp4 配音.wav 输出.mp4 --engine sync3
+python -m extractor.lipsync 原视频.mp4 配音.wav 输出.mp4 --engine latentsync
 curl -X POST http://127.0.0.1:8300/lipsync -H "Content-Type: application/json" \
-    -d '{"video_path": "/path/src.mp4", "audio_path": "/path/tts_out.wav", "out_path": "outputs/lipsync.mp4"}'
+  -d '{"video_path":"/path/src.mp4","audio_path":"/path/tts_out.wav","out_path":"outputs/lipsync.mp4","engine":"auto"}'
 ```
 
-仓库路径可用 `MUSETALK_DIR` 覆盖。输入建议 25fps；`bbox_shift` 可微调张口幅度。**MuseTalk 依赖与主环境冲突，故在独立 venv 内以子进程运行**。CPU 上为逐帧生成，非常慢（约每帧 1-2s 面部关键点 + 生成，10s 视频需十几分钟），生产强烈建议 GPU。
+已克隆官方代码到 `D:/LipForcing`。14B 推理峰值约 37GB（预计算文本嵌入）或约 50GB（运行时 UMT5），因此当前 RTX 3060 6GB 必须使用 48GB 远程 GPU Worker。Worker 入口为 `scripts/lipforcing_worker.py`。
+
+在 48GB Ubuntu GPU 主机上，将本仓库放到 `/opt/humen` 后执行：
+
+```bash
+bash /opt/humen/scripts/setup_lipforcing_worker.sh
+# 按脚本末尾打印的 uvicorn 命令启动，再把地址写入本机 LIPFORCING_API_URL
+```
+
+部署脚本固定到已验证的官方提交 `fc86477`，预先生成 UMT5 文本嵌入并改用 `onnxruntime-gpu`。Worker 单并发执行，每个任务使用独立目录，并通过 ffprobe 校验最终 H.264/AAC 文件；官方脚本即使单样本失败也可能返回退出码 0，因此不会仅凭退出码判成功。
+
+第四步会先把视频转为模型训练帧率 25fps；生成后恢复原视频帧率，并重新合入完整目标音频，确保最终时长和音轨以目标语音为准。Sync-3 直接上传单文件限制 20MB，`/lipsync` 默认先裁剪/对齐视频。
+
+## 字幕、关键词素材与 AI 封面
+
+- 字幕（SUB）：已知最终文案时用 **FunASR `fa-zh`** 做文本-音频强制对齐，不用 ASR 重新猜文案；SRT/ASS、关键词高亮、逐字卡拉 OK 和 libass 烧录均为确定性本地处理。
+- 关键词配素材（MAT）：有 `DEEPSEEK_API_KEY` 时由配置的 DeepSeek 模型抽取关键词，否则使用本地规则；先匹配用户/内置素材库，未命中时可由 **`gpt-image-2`** 按完整文案语义生成。文案只有“小技巧”等泛词时不猜主题、不插入无关素材。
+- 封面（COV）：默认直接保留原视频真实首帧，只做抖音式调色、黑描边白/黄大字和双画幅裁切，人物不交给图片模型重绘；仅显式传 `--ai-cover` 才启用生成式底图。
+
+一分钟以上视频需要约 300–450 字的完整口播文案（实际长度由语速决定），并使用高级版导出。原视频应不短于目标音频；本例源视频 100 秒，可直接支持约 60–90 秒成片：
+
+```bash
+python scripts/run_full_pipeline.py \
+  --text-file scripts/my_60s_script.txt \
+  --cover-title "具体主题标题" \
+  --material-keywords "具体对象,具体场景"
+```
+
+流水线先生成长配音，再按音频时长裁剪/轻微慢放画面，随后执行对口型、FunASR 字幕、主题素材和双画幅导出。默认不叠加可见的 “AI Generated” 水印。
+
+## 音视频时长对齐（音频优先，PRD 4.4 LIP-002）
+
+成片音轨 100% 使用目标语音（LIP-011）；画面向音频时长看齐，帧率不变（LIP-012）：
+
+| 情况 | 策略 |
+|------|------|
+| 音频 ≤ 视频 | `trim`：裁掉视频尾部 |
+| 音频略长（≤8%） | `slowdown`：视频整体轻微慢放补齐 |
+| 音频远长于视频 | `pingpong`：正放+倒放来回拼接再裁齐 |
+
+```bash
+# CLI（FFMPEG_BIN 指定 ffmpeg 路径）
+python -m extractor.av_align 原视频.mp4 目标语音.wav outputs/aligned.mp4
+# {"strategy": "trim", "video_duration": 100.31, "audio_duration": 4.807, ...}
+
+# 服务接口；/lipsync 默认 align_first=true 自动先对齐
+curl -X POST http://127.0.0.1:8300/align -H "Content-Type: application/json" \
+  -d '{"video_path":"/path/src.mp4","audio_path":"/path/tts.wav","out_path":"outputs/aligned.mp4"}'
+```
 
 ## 内存要求
 
